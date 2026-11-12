@@ -23,7 +23,7 @@
 # and vulnerabilities without a vendor fix need separate remediation.
 
 - name: Apply Ubuntu 24.04 security updates and assess known CVEs
-  hosts: ubuntu_servers
+  hosts: all
   become: true
   gather_facts: true
   serial: 1
