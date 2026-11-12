@@ -1,0 +1,461 @@
+---
+# Ubuntu 24.04 LTS security remediation and vulnerability reduction
+#
+# Covers security updates for ALL APT-managed packages on Ubuntu 24.04.
+# CVEs from the supplied Threat Details-2026.xlsx that apply to Ubuntu
+# Noble kernel packages:
+#   CVE-2026-23111  linux (Noble GA): fixed in 6.8.0-107.107
+#   CVE-2026-31695  linux (Noble GA): fixed in 6.8.0-136.136
+#   CVE-2026-98432  linux (Noble GA): fixed in 6.8.0-149.149
+# The supplied register also contains CVE-2026-121156 (Google Chrome) and
+# CVE-2026-97798 (Windows). These are not Ubuntu OS/kernel fixes and must be
+# remediated on the affected endpoint platforms separately.
+#
+# The combined minimum for these three CVEs on the Noble GA generic kernel
+# is 6.8.0-149.149. Do NOT apply this threshold to HWE, AWS, Azure, GCP,
+# NVIDIA, OEM, FIPS, low-latency, Amazon Linux, or other kernel streams.
+# Those streams are updated from their own configured repositories and
+# reported for manual flavour-specific validation.
+#
+# This playbook cannot guarantee "zero vulnerabilities": APT only patches
+# packages available from configured repositories. Third-party apps,
+# unsupported software, configuration flaws, Windows/macOS, containers,
+# and vulnerabilities without a vendor fix need separate remediation.
+
+- name: Apply Ubuntu 24.04 security updates and assess known CVEs
+  hosts: ubuntu_servers
+  become: true
+  gather_facts: true
+  serial: 1
+  any_errors_fatal: true
+
+  vars:
+    reboot_if_required: false
+    reboot_timeout_seconds: 1800
+    minimum_root_free_mb: 2048
+    apt_lock_timeout_seconds: 900
+    preserve_running_kernel: true
+    run_autoremove: false
+    allow_held_packages: false
+    audit_directory: /var/log/ansible-ubuntu-security
+    critical_services:
+      - ssh
+
+    noble_ga_kernel_cve_threshold: "6.8.0-149.149"
+
+  pre_tasks:
+    - name: Require Ubuntu 24.04 LTS
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+          - ansible_distribution_version is version("24.04", ">=")
+          - ansible_distribution_version is version("25.00", "<")
+        fail_msg: >-
+          This playbook targets Ubuntu 24.x only. Detected
+          {{ ansible_distribution | default('unknown') }}
+          {{ ansible_distribution_version | default('unknown') }}.
+
+    - name: Check root filesystem free space
+      ansible.builtin.shell: "df -Pm / | awk 'NR==2 {print $4}'"
+      args:
+        executable: /bin/bash
+      register: root_free_mb
+      changed_when: false
+
+    - name: Require sufficient free space
+      ansible.builtin.assert:
+        that:
+          - root_free_mb.stdout | int >= minimum_root_free_mb | int
+        fail_msg: >-
+          Only {{ root_free_mb.stdout }} MB is available on /. At least
+          {{ minimum_root_free_mb }} MB is required before patching.
+
+    - name: Capture running kernel
+      ansible.builtin.command: uname -r
+      register: kernel_before
+      changed_when: false
+
+    - name: Find running kernel image package status
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - -W
+          - -f=${Status}
+          - "linux-image-{{ kernel_before.stdout }}"
+      register: running_kernel_package_status
+      changed_when: false
+      failed_when: false
+
+    - name: Mark running kernel image as manually installed
+      ansible.builtin.command:
+        argv:
+          - apt-mark
+          - manual
+          - "linux-image-{{ kernel_before.stdout }}"
+      register: preserve_kernel_result
+      changed_when: "'set to manual' in preserve_kernel_result.stdout"
+      when:
+        - preserve_running_kernel | bool
+        - running_kernel_package_status.rc == 0
+        - "'install ok installed' in running_kernel_package_status.stdout"
+
+    - name: Create audit directory
+      ansible.builtin.file:
+        path: "{{ audit_directory }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Record operating system, repositories and kernel flavour
+      ansible.builtin.shell: |
+        set -o pipefail
+        {
+          echo "Timestamp: {{ ansible_date_time.iso8601 }}"
+          echo "Hostname: $(hostname -f 2>/dev/null || hostname)"
+          echo "OS: $(. /etc/os-release; echo "$PRETTY_NAME")"
+          echo "Codename: $(. /etc/os-release; echo "$VERSION_CODENAME")"
+          echo "Architecture: $(dpkg --print-architecture)"
+          echo "Virtualization: $(systemd-detect-virt 2>/dev/null || true)"
+          echo "Running kernel: $(uname -r)"
+          echo "Kernel image package:"
+          dpkg-query -W -f='${binary:Package}\t${Version}\t${Status}\n' \
+            "linux-image-$(uname -r)" 2>/dev/null || true
+          echo "Installed kernel meta-packages:"
+          dpkg-query -W -f='${binary:Package}\t${Version}\t${Status}\n' \
+            'linux-generic*' 'linux-aws*' 'linux-azure*' 'linux-gcp*' \
+            'linux-nvidia*' 'linux-oem*' 'linux-lowlatency*' 2>/dev/null || true
+          echo "APT sources:"
+          grep -RhsE '^[[:space:]]*(deb |URIs:|Suites:|Components:)' \
+            /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null || true
+        }
+      args:
+        executable: /bin/bash
+      register: prepatch_inventory
+      changed_when: false
+
+    - name: Save pre-patch inventory
+      ansible.builtin.copy:
+        content: "{{ prepatch_inventory.stdout }}\n"
+        dest: "{{ audit_directory }}/prepatch-{{ ansible_date_time.iso8601_basic_short }}.txt"
+        owner: root
+        group: root
+        mode: "0640"
+
+  tasks:
+    - name: Refresh APT indexes
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 0
+        update_cache_retries: 5
+        update_cache_retry_max_delay: 30
+        lock_timeout: "{{ apt_lock_timeout_seconds }}"
+
+    - name: Check held packages
+      ansible.builtin.command: apt-mark showhold
+      register: held_packages
+      changed_when: false
+
+    - name: Stop when held packages exist unless explicitly approved
+      ansible.builtin.assert:
+        that:
+          - allow_held_packages | bool or held_packages.stdout_lines | length == 0
+        fail_msg: >-
+          Held packages detected: {{ held_packages.stdout_lines | join(', ') }}.
+          Review and approve these packages before continuing.
+
+    - name: Capture packages available for upgrade
+      ansible.builtin.command: apt list --upgradable
+      register: upgradable_before
+      changed_when: false
+
+    - name: Save available updates before patching
+      ansible.builtin.copy:
+        content: "{{ upgradable_before.stdout }}\n"
+        dest: "{{ audit_directory }}/upgradable-before-{{ ansible_date_time.iso8601_basic_short }}.txt"
+        owner: root
+        group: root
+        mode: "0640"
+
+    - name: Simulate full upgrade
+      ansible.builtin.command: apt-get -s -o Dpkg::Use-Pty=0 full-upgrade
+      register: apt_simulation
+      changed_when: false
+
+    - name: Save APT transaction simulation
+      ansible.builtin.copy:
+        content: "{{ apt_simulation.stdout }}\n"
+        dest: "{{ audit_directory }}/apt-simulation-{{ ansible_date_time.iso8601_basic_short }}.txt"
+        owner: root
+        group: root
+        mode: "0640"
+
+    - name: Upgrade all packages from configured Ubuntu and approved third-party APT repositories
+      ansible.builtin.apt:
+        upgrade: dist
+        dpkg_options: "force-confdef,force-confold"
+        lock_timeout: "{{ apt_lock_timeout_seconds }}"
+      register: apt_upgrade_result
+
+    - name: Clean obsolete downloaded package files
+      ansible.builtin.apt:
+        autoclean: true
+        lock_timeout: "{{ apt_lock_timeout_seconds }}"
+
+    - name: Optionally remove unused packages
+      ansible.builtin.apt:
+        autoremove: true
+        purge: false
+        lock_timeout: "{{ apt_lock_timeout_seconds }}"
+      when: run_autoremove | bool
+
+    - name: Refresh APT indexes after upgrades
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 0
+        lock_timeout: "{{ apt_lock_timeout_seconds }}"
+
+    - name: Capture active kernel family
+      ansible.builtin.shell: |
+        krel="$(uname -r)"
+        case "$krel" in
+          *-generic)
+            case "$krel" in
+              6.8.0-*) family="noble_ga_generic" ;;
+              *) family="generic_non_ga_manual_review" ;;
+            esac
+            ;;
+          *-aws) family="aws_manual_review" ;;
+          *-azure) family="azure_manual_review" ;;
+          *-gcp) family="gcp_manual_review" ;;
+          *-nvidia*) family="nvidia_manual_review" ;;
+          *-oem*) family="oem_manual_review" ;;
+          *-lowlatency*) family="lowlatency_manual_review" ;;
+          *-oracle*) family="oracle_manual_review" ;;
+          *) family="unknown_manual_review" ;;
+        esac
+        image_pkg="linux-image-${krel}"
+        image_version="$(dpkg-query -W -f='${Version}' "$image_pkg" 2>/dev/null || true)"
+        printf 'kernel_release=%s\nfamily=%s\nimage_package=%s\nimage_version=%s\n' \
+          "$krel" "$family" "$image_pkg" "$image_version"
+      args:
+        executable: /bin/bash
+      register: kernel_detection
+      changed_when: false
+
+    - name: Set kernel assessment facts
+      ansible.builtin.set_fact:
+        detected_kernel_release: "{{ (kernel_detection.stdout | regex_findall('(?m)^kernel_release=(.*)$') | first) | default('unknown') }}"
+        detected_kernel_family: "{{ (kernel_detection.stdout | regex_findall('(?m)^family=(.*)$') | first) | default('unknown_manual_review') }}"
+        detected_kernel_package: "{{ (kernel_detection.stdout | regex_findall('(?m)^image_package=(.*)$') | first) | default('') }}"
+        detected_kernel_package_version: "{{ (kernel_detection.stdout | regex_findall('(?m)^image_version=(.*)$') | first) | default('') }}"
+
+    - name: Check installed kernel package against combined Noble GA CVE threshold
+      ansible.builtin.shell: |
+        if [ "{{ detected_kernel_family }}" != "noble_ga_generic" ] || [ -z "{{ detected_kernel_package_version }}" ]; then
+          echo "MANUAL_REVIEW_REQUIRED"
+          exit 2
+        fi
+        if dpkg --compare-versions "{{ detected_kernel_package_version }}" ge "{{ noble_ga_kernel_cve_threshold }}"; then
+          echo "INSTALLED_RUNNING_KERNEL_PACKAGE_MEETS_THRESHOLD"
+        else
+          echo "INSTALLED_RUNNING_KERNEL_PACKAGE_BELOW_THRESHOLD"
+        fi
+      args:
+        executable: /bin/bash
+      register: kernel_package_cve_check
+      changed_when: false
+      failed_when: false
+
+    - name: Check reboot-required marker
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required_before
+
+    - name: Read reboot-required package list
+      ansible.builtin.command: cat /var/run/reboot-required.pkgs
+      register: reboot_packages
+      changed_when: false
+      failed_when: false
+      when: reboot_required_before.stat.exists
+
+    - name: Preserve and verify old kernel package before any reboot
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - -W
+          - -f=${Status}
+          - "linux-image-{{ kernel_before.stdout }}"
+      register: old_kernel_still_installed
+      changed_when: false
+      failed_when: false
+      when: preserve_running_kernel | bool
+
+    - name: Verify old kernel image exists in boot directory
+      ansible.builtin.stat:
+        path: "/boot/vmlinuz-{{ kernel_before.stdout }}"
+      register: old_kernel_image
+      when: preserve_running_kernel | bool
+
+    - name: Refuse reboot if old kernel recovery image is missing
+      ansible.builtin.assert:
+        that:
+          - old_kernel_still_installed.rc == 0
+          - "'install ok installed' in old_kernel_still_installed.stdout"
+          - old_kernel_image.stat.exists
+        fail_msg: >-
+          The pre-update kernel is not safely preserved. Do not reboot.
+          Use a VM/cloud snapshot and out-of-band console recovery plan.
+      when: preserve_running_kernel | bool
+
+    - name: Reboot only when required and explicitly approved
+      ansible.builtin.reboot:
+        msg: "Approved reboot after Ubuntu 24.04 security updates"
+        reboot_timeout: "{{ reboot_timeout_seconds }}"
+        connect_timeout: 10
+        post_reboot_delay: 30
+        test_command: whoami
+      when:
+        - reboot_required_before.stat.exists
+        - reboot_if_required | bool
+
+    - name: Capture running kernel after optional reboot
+      ansible.builtin.command: uname -r
+      register: kernel_after
+      changed_when: false
+
+    - name: Query package version for the kernel actually running
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - -W
+          - -f=${Version}
+          - "linux-image-{{ kernel_after.stdout }}"
+      register: running_kernel_package_version_after
+      changed_when: false
+      failed_when: false
+
+    - name: Check running kernel against the combined Noble GA threshold
+      ansible.builtin.shell: |
+        if [ "{{ detected_kernel_family }}" != "noble_ga_generic" ] || [ -z "{{ running_kernel_package_version_after.stdout | default('') }}" ]; then
+          echo "MANUAL_REVIEW_REQUIRED"
+          exit 2
+        fi
+        if dpkg --compare-versions "{{ running_kernel_package_version_after.stdout | default('') }}" ge "{{ noble_ga_kernel_cve_threshold }}"; then
+          echo "RUNNING_KERNEL_MEETS_ALL_THREE_CVE_THRESHOLDS"
+        else
+          echo "RUNNING_KERNEL_BELOW_CVE_THRESHOLD"
+        fi
+      args:
+        executable: /bin/bash
+      register: running_kernel_cve_check
+      changed_when: false
+      failed_when: false
+
+    - name: Check whether reboot remains pending
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required_after
+
+    - name: Verify configured critical services
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - is-active
+          - "{{ item }}"
+      loop: "{{ critical_services }}"
+      register: service_checks
+      changed_when: false
+      failed_when: false
+
+    - name: Fail if any critical service is not active
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - item.stdout == "active"
+        fail_msg: "Critical service {{ item.item }} is not active. Investigate before closing maintenance."
+      loop: "{{ service_checks.results }}"
+
+    - name: Capture remaining upgradable packages
+      ansible.builtin.command: apt list --upgradable
+      register: upgradable_after
+      changed_when: false
+
+    - name: Capture Ubuntu Pro and security-support status when available
+      ansible.builtin.shell: |
+        if command -v pro >/dev/null 2>&1; then
+          pro status || true
+          pro security-status || true
+        elif command -v ubuntu-security-status >/dev/null 2>&1; then
+          ubuntu-security-status || true
+        else
+          echo "Ubuntu Pro/security-status client not installed; support status not assessed."
+        fi
+      args:
+        executable: /bin/bash
+      register: ubuntu_security_support_status
+      changed_when: false
+
+    - name: Write final security remediation report
+      ansible.builtin.copy:
+        content: |
+          Host: {{ inventory_hostname }}
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          CVEs from supplied threat register relevant to Noble kernel:
+            CVE-2026-23111: Noble GA fixed in 6.8.0-107.107
+            CVE-2026-31695: Noble GA fixed in 6.8.0-136.136
+            CVE-2026-98432: Noble GA fixed in 6.8.0-149.149
+          Combined Noble GA generic kernel threshold: {{ noble_ga_kernel_cve_threshold }}
+          Detected kernel family: {{ detected_kernel_family }}
+          Kernel before update: {{ kernel_before.stdout }}
+          Kernel after play: {{ kernel_after.stdout }}
+          Running kernel package version after play: {{ running_kernel_package_version_after.stdout | default('unknown') }}
+          Kernel package assessment before reboot decision: {{ kernel_package_cve_check.stdout | default('MANUAL_REVIEW_REQUIRED') }}
+          Running kernel CVE assessment: {{ running_kernel_cve_check.stdout | default('MANUAL_REVIEW_REQUIRED') }}
+          Reboot required before play: {{ reboot_required_before.stat.exists }}
+          Reboot still pending: {{ reboot_required_after.stat.exists }}
+          Remaining upgradable packages:
+          {{ upgradable_after.stdout }}
+          Ubuntu Pro/security support status:
+          {{ ubuntu_security_support_status.stdout }}
+          Critical service results:
+          {% for result in service_checks.results %}
+          - {{ result.item }}: {{ result.stdout | default('unknown') }}
+          {% endfor %}
+          NOTE: APT package patching does not certify zero vulnerabilities.
+          Review non-Ubuntu packages, third-party software, containers, application
+          dependencies, configuration findings and unsupported kernel flavours separately.
+        dest: "{{ audit_directory }}/security-report-{{ ansible_date_time.iso8601_basic_short }}.txt"
+        owner: root
+        group: root
+        mode: "0640"
+
+    - name: Display final remediation status
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "Kernel family: {{ detected_kernel_family }}"
+          - "Kernel running: {{ kernel_after.stdout }}"
+          - "Running kernel CVE check: {{ running_kernel_cve_check.stdout | default('MANUAL_REVIEW_REQUIRED') }}"
+          - "Reboot pending: {{ reboot_required_after.stat.exists }}"
+          - "Remaining upgradable package output saved to {{ audit_directory }}"
+
+    - name: Fail if a Noble GA generic kernel is still below the combined CVE threshold
+      ansible.builtin.assert:
+        that:
+          - running_kernel_cve_check.stdout == "RUNNING_KERNEL_MEETS_ALL_THREE_CVE_THRESHOLDS"
+          - not reboot_required_after.stat.exists
+        fail_msg: >-
+          The Ubuntu 24.04 Noble GA generic kernel CVE remediation is not confirmed.
+          Check the report under {{ audit_directory }}.
+      when: detected_kernel_family == "noble_ga_generic"
+
+    - name: Mark non-GA or unknown kernel flavours for manual validation
+      ansible.builtin.debug:
+        msg: >-
+          MANUAL REVIEW REQUIRED for {{ detected_kernel_family }}.
+          Package updates were applied from configured repositories, but this
+          playbook does not claim the three Noble GA kernel CVEs are fixed for
+          this kernel flavour. Validate against the matching Ubuntu CVE tracker.
+      when: detected_kernel_family != "noble_ga_generic"
+
