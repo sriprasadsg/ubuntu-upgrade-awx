@@ -1,0 +1,146 @@
+---
+- name: Remediate Linux kernel and package vulnerabilities
+  hosts: linux_targets
+  become: true
+  gather_facts: true
+  serial: 1
+
+  vars:
+    # Set to true only during an approved maintenance window.
+    allow_reboot: false
+    apt_cache_valid_time: 3600
+    remediation_report_dir: "./remediation-reports"
+
+  pre_tasks:
+    - name: Confirm supported operating system
+      ansible.builtin.assert:
+        that:
+          - ansible_os_family == "Debian"
+          - ansible_pkg_mgr == "apt"
+        fail_msg: >-
+          This playbook supports Debian/Ubuntu systems using APT.
+          Detected {{ ansible_distribution }} {{ ansible_distribution_version }}
+          with package manager {{ ansible_pkg_mgr }}.
+
+    - name: Record kernel before remediation
+      ansible.builtin.command: uname -r
+      register: kernel_before
+      changed_when: false
+
+    - name: Record distribution and release
+      ansible.builtin.debug:
+        msg:
+          - "Host: {{ inventory_hostname }}"
+          - "OS: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Kernel before: {{ kernel_before.stdout }}"
+
+  tasks:
+    - name: Refresh APT package indexes
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: "{{ apt_cache_valid_time }}"
+
+    - name: Upgrade installed packages, including available kernel security updates
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: false
+        dpkg_options: "force-confdef,force-confold"
+        lock_timeout: 300
+      register: package_upgrade
+
+    - name: Check whether the system requires a reboot
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required
+
+    - name: Display reboot decision
+      ansible.builtin.debug:
+        msg: >-
+          {% if reboot_required.stat.exists %}
+          A reboot is required. allow_reboot={{ allow_reboot }}.
+          {% else %}
+          No reboot-required marker was found.
+          {% endif %}
+
+    - name: Reboot host when explicitly approved
+      ansible.builtin.reboot:
+        msg: "Reboot initiated by approved Ansible vulnerability remediation."
+        reboot_timeout: 1800
+        connect_timeout: 10
+        post_reboot_delay: 30
+        test_command: "uname -r"
+      when:
+        - allow_reboot | bool
+        - reboot_required.stat.exists
+
+    - name: Read running kernel after remediation
+      ansible.builtin.command: uname -r
+      register: kernel_after
+      changed_when: false
+
+    - name: Check remaining reboot requirement
+      ansible.builtin.stat:
+        path: /var/run/reboot-required
+      register: reboot_required_after
+
+    - name: Collect installed kernel package versions
+      ansible.builtin.shell: |
+        set -o pipefail
+        dpkg-query -W -f='${binary:Package}\t${Version}\n' 'linux-image-*' 2>/dev/null \
+          | sort -V || true
+      args:
+        executable: /bin/bash
+      register: installed_kernels
+      changed_when: false
+
+    - name: Build remediation status
+      ansible.builtin.set_fact:
+        remediation_status: >-
+          {% if reboot_required_after.stat.exists %}
+          UPDATED_REBOOT_PENDING
+          {% else %}
+          UPDATED_REBOOT_NOT_REQUIRED_OR_COMPLETED
+          {% endif %}
+
+    - name: Show remediation summary
+      ansible.builtin.debug:
+        msg:
+          host: "{{ inventory_hostname }}"
+          os: "{{ ansible_distribution }} {{ ansible_distribution_version }}"
+          kernel_before: "{{ kernel_before.stdout }}"
+          kernel_after: "{{ kernel_after.stdout }}"
+          reboot_was_required: "{{ reboot_required.stat.exists }}"
+          reboot_still_required: "{{ reboot_required_after.stat.exists }}"
+          reboot_permitted: "{{ allow_reboot }}"
+          status: "{{ remediation_status | trim }}"
+          installed_kernel_packages: "{{ installed_kernels.stdout_lines }}"
+
+    - name: Create report directory on Ansible controller
+      ansible.builtin.file:
+        path: "{{ remediation_report_dir }}"
+        state: directory
+        mode: "0750"
+      delegate_to: localhost
+      become: false
+
+    - name: Save per-host remediation report on Ansible controller
+      ansible.builtin.copy:
+        dest: "{{ remediation_report_dir }}/{{ inventory_hostname }}-remediation.txt"
+        mode: "0640"
+        content: |
+          Vulnerability remediation report
+          =================================
+          Host: {{ inventory_hostname }}
+          OS: {{ ansible_distribution }} {{ ansible_distribution_version }}
+          Date: {{ ansible_date_time.iso8601 }}
+          Kernel before: {{ kernel_before.stdout }}
+          Kernel after: {{ kernel_after.stdout }}
+          Reboot required before reboot step: {{ reboot_required.stat.exists }}
+          Reboot still required: {{ reboot_required_after.stat.exists }}
+          Reboot permitted: {{ allow_reboot }}
+          Status: {{ remediation_status | trim }}
+
+          Installed kernel packages:
+          {{ installed_kernels.stdout }}
+      delegate_to: localhost
+      become: false
