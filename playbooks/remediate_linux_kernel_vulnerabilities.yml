@@ -1,6 +1,6 @@
 ---
 - name: Remediate Linux kernel and package vulnerabilities
-  hosts: linux_targets
+  hosts: all
   become: true
   gather_facts: true
   serial: 1
