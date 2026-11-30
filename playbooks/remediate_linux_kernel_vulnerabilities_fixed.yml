@@ -1,6 +1,6 @@
 ---
 - name: Remediate Linux kernel and package vulnerabilities
-  hosts: linux_targets
+  hosts: all
   become: true
   become_method: sudo
   become_user: root
